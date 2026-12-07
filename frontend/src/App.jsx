@@ -1,1044 +1,574 @@
-const API_URL =
-  "https://creator-rag-chatbot.onrender.com";
-import { useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import axios from "axios";
 import "./App.css";
+import VideoCard from "./components/VideoCard";
+import ChatPanel from "./components/ChatPanel";
 import StatsChart from "./components/StatsChart";
-import {
-  ResponsiveContainer,
-  BarChart,
-  Bar,
-  XAxis,
-  YAxis,
-  Tooltip,
-  Legend
-} from "recharts";
+import { detectTextDirection } from "./utils/textDirection";
+
+const API_URL = import.meta.env.VITE_API_URL || "http://localhost:8000";
+const LAST_THREAD_STORAGE_KEY = "creator_rag_last_thread_id";
+
+function newThreadId() {
+  return `thread_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+}
+
+function readSavedThreadId() {
+  try {
+    return window.localStorage.getItem(LAST_THREAD_STORAGE_KEY) || "";
+  } catch {
+    return "";
+  }
+}
+
+function saveLastThreadId(tid) {
+  try {
+    if (tid) {
+      window.localStorage.setItem(LAST_THREAD_STORAGE_KEY, tid);
+    } else {
+      window.localStorage.removeItem(LAST_THREAD_STORAGE_KEY);
+    }
+  } catch {
+    // Ignore storage quota / privacy mode restrictions
+  }
+}
 
 function App() {
-  
   const [videoAUrl, setVideoAUrl] = useState("");
   const [videoBUrl, setVideoBUrl] = useState("");
-
   const [videoAData, setVideoAData] = useState(null);
   const [videoBData, setVideoBData] = useState(null);
 
-  const [question, setQuestion] = useState("");
-
+  const [threadId, setThreadId] = useState(newThreadId);
   const [messages, setMessages] = useState([]);
-  const [sources, setSources] = useState([]);
+  const [streaming, setStreaming] = useState(false);
 
-  const [loading, setLoading] = useState(false);
+  const [processing, setProcessing] = useState(false);
+  const [errorBanner, setErrorBanner] = useState("");
 
-const [transcript, setTranscript] = useState("");
-const [showTranscript, setShowTranscript] = useState(false);
+  const [savedSession, setSavedSession] = useState(null);
+  const [restoringSession, setRestoringSession] = useState(false);
 
-const totalViews =
-  (videoAData?.views || 0) +
-  (videoBData?.views || 0);
+  const [transcriptModal, setTranscriptModal] = useState(null);
+  const streamAbortRef = useRef(null);
 
-const videoAViewsPercent =
-  totalViews > 0
-    ? (
-        (videoAData?.views || 0) /
-        totalViews
-      ) * 100
-    : 0;
-
-const videoBViewsPercent =
-  totalViews > 0
-    ? (
-        (videoBData?.views || 0) /
-        totalViews
-      ) * 100
-    : 0;
-
-const chartData = [
-  {
-  metric: "Views %",
-  VideoA: videoAViewsPercent,
-  VideoB: videoBViewsPercent,
-},
-  {
-    name: "Likes",
-    VideoA: videoAData?.likes || 0,
-    VideoB: videoBData?.likes || 0
-  },
-  {
-    name: "Comments",
-    VideoA: videoAData?.comments || 0,
-    VideoB: videoBData?.comments || 0
-  }
-];
-
-  const processVideos = async () => {
-
-    try {
-
-      setLoading(true);
-
-      const res = await axios.post(
-        `${API_URL}/process-videos`,
-        {
-          video_a_url: videoAUrl,
-          video_b_url: videoBUrl
+  useEffect(() => {
+    // Start a fresh UI session on page load/refresh; offer explicit opt-in restore if prior videos exist.
+    axios
+      .get(`${API_URL}/videos`)
+      .then((res) => {
+        if (res.data?.video_a && res.data?.video_b) {
+          setSavedSession({
+            videoA: res.data.video_a,
+            videoB: res.data.video_b,
+            threadId: readSavedThreadId(),
+          });
         }
-      );
-      console.log("Video A:", res.data.video_a);
-      console.log("Video B:", res.data.video_b);
+      })
+      .catch(() => {});
 
-      setVideoAData(
-        res.data.video_a
-      );
+    return () => {
+      streamAbortRef.current?.abort();
+    };
+  }, []);
 
-      setVideoBData(
-        res.data.video_b
-      );
+  useEffect(() => {
+    if (!transcriptModal) return;
+    const onKeyDown = (e) => {
+      if (e.key === "Escape") setTranscriptModal(null);
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [transcriptModal]);
 
-      setMessages(prev => [
-        ...prev,
-        {
-          role: "System",
-          content:
-            "Videos processed successfully."
-        }
-      ]);
-
-    } catch (error) {
-
-      console.error(error);
-
-      setMessages(prev => [
-        ...prev,
-        {
-          role: "System",
-          content:
-            "Failed to process videos."
-        }
-      ]);
-    }
-
-    setLoading(false);
+  const stopStreaming = () => {
+    streamAbortRef.current?.abort();
+    streamAbortRef.current = null;
+    setStreaming(false);
   };
 
-  const askQuestion = async () => {
-
-    if (!question.trim()) return;
-
+  const restoreSavedSession = async (includeChat = true) => {
+    if (!savedSession) return;
+    setRestoringSession(true);
+    setErrorBanner("");
     try {
+      const { videoA, videoB, threadId: priorThreadId } = savedSession;
+      setVideoAData(videoA);
+      setVideoBData(videoB);
+      setVideoAUrl(videoA.url || "");
+      setVideoBUrl(videoB.url || "");
 
-      const res = await axios.post(
-        `${API_URL}/chat`,
-        {
-          question: question
+      if (includeChat && priorThreadId) {
+        const res = await axios.get(`${API_URL}/chat/history/${priorThreadId}`);
+        const restoredMsgs = res.data?.messages || [];
+        if (restoredMsgs.length > 0) {
+          setThreadId(priorThreadId);
+          setMessages(restoredMsgs);
+        } else {
+          const freshTid = newThreadId();
+          setThreadId(freshTid);
+          setMessages([]);
         }
-      );
+      } else {
+        const freshTid = newThreadId();
+        setThreadId(freshTid);
+        setMessages([]);
+      }
+      setSavedSession(null);
+    } catch {
+      setErrorBanner("Failed to restore previous session chat history; loaded saved videos into a fresh chat.");
+      setThreadId(newThreadId());
+      setMessages([]);
+      setSavedSession(null);
+    } finally {
+      setRestoringSession(false);
+    }
+  };
 
-      setMessages(prev => [
-        ...prev,
-        {
-          role: "User",
-          content: question
-        },
-        {
-          role: "AI",
-          content: res.data.answer
-        }
-      ]);
+  const processVideos = async (e) => {
+    e?.preventDefault();
+    if (!videoAUrl.trim() || !videoBUrl.trim()) {
+      setErrorBanner("Please provide both Video A and Video B URLs.");
+      return;
+    }
 
-      setSources(
-        res.data.sources || []
-      );
-
-      setQuestion("");
-
-    } catch (error) {
-
-      console.error(error);
-
-      setMessages(prev => [
-        ...prev,
+    stopStreaming();
+    setErrorBanner("");
+    setSavedSession(null);
+    setProcessing(true);
+    try {
+      const res = await axios.post(`${API_URL}/process-videos`, {
+        video_a_url: videoAUrl.trim(),
+        video_b_url: videoBUrl.trim(),
+      });
+      const freshTid = newThreadId();
+      setVideoAData(res.data.video_a);
+      setVideoBData(res.data.video_b);
+      setThreadId(freshTid);
+      saveLastThreadId(freshTid);
+      setMessages([
         {
           role: "System",
           content:
-            "Failed to get answer."
-        }
+            "Both videos have been transcribed, chunked with timestamps, and indexed in ChromaDB.",
+        },
       ]);
+    } catch (err) {
+      const detail =
+        err.response?.data?.detail ||
+        err.message ||
+        "Failed to process videos.";
+      setErrorBanner(detail);
+    } finally {
+      setProcessing(false);
+    }
+  };
+
+  const handleSaveMetrics = async (payload) => {
+    const res = await axios.patch(`${API_URL}/videos/metrics`, payload);
+    const updated = res.data.video;
+    if (updated.video_id === "A") setVideoAData(updated);
+    if (updated.video_id === "B") setVideoBData(updated);
+  };
+
+  const sendQuestion = async (questionText) => {
+    setErrorBanner("");
+    setStreaming(true);
+
+    const userMessage = { role: "User", content: questionText };
+    const assistantPlaceholder = {
+      role: "Assistant",
+      content: "",
+      sources: [],
+      streaming: true,
+    };
+
+    setMessages((prev) => [...prev, userMessage, assistantPlaceholder]);
+
+    const updateLastAssistant = (updater) => {
+      setMessages((prev) => {
+        const next = [...prev];
+        const idx = next.length - 1;
+        if (idx >= 0 && next[idx].role === "Assistant") {
+          next[idx] = updater(next[idx]);
+        }
+        return next;
+      });
+    };
+
+    streamAbortRef.current?.abort();
+    const controller = new AbortController();
+    streamAbortRef.current = controller;
+
+    try {
+      const response = await fetch(`${API_URL}/chat/stream`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ question: questionText, thread_id: threadId }),
+        signal: controller.signal,
+      });
+
+      if (!response.ok || !response.body) {
+        throw new Error(`Server error (${response.status})`);
+      }
+
+      const reader = response.body.getReader();
+      const decoder = new TextDecoder();
+      let buffer = "";
+
+      const processFrame = (frame) => {
+        const lines = frame.split("\n");
+        let eventType = "message";
+        const dataParts = [];
+        for (const line of lines) {
+          if (line.startsWith("event:")) {
+            eventType = line.slice(6).trim();
+          } else if (line.startsWith("data:")) {
+            dataParts.push(line.slice(5).trim());
+          }
+        }
+        const dataLine = dataParts.join("\n");
+        if (!dataLine) return;
+
+        const payload = JSON.parse(dataLine);
+        if (eventType === "sources") {
+          updateLastAssistant((msg) => ({
+            ...msg,
+            sources: payload.sources || [],
+          }));
+        } else if (eventType === "token") {
+          updateLastAssistant((msg) => ({
+            ...msg,
+            content: msg.content + (payload.token || ""),
+          }));
+        } else if (eventType === "error") {
+          updateLastAssistant((msg) => ({
+            ...msg,
+            content: `${msg.content}\n\n[Stream error: ${payload.error || "Unknown error"}]`.trim(),
+            streaming: false,
+          }));
+        } else if (eventType === "done") {
+          saveLastThreadId(threadId);
+          updateLastAssistant((msg) => ({
+            ...msg,
+            content: payload.answer || msg.content,
+            streaming: false,
+          }));
+        }
+      };
+
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        buffer += decoder.decode(value, { stream: true }).replace(/\r\n/g, "\n");
+
+        const frames = buffer.split("\n\n");
+        buffer = frames.pop() || "";
+        for (const frame of frames) {
+          processFrame(frame);
+        }
+      }
+
+      if (buffer.trim()) {
+        processFrame(buffer.trim());
+      }
+
+      updateLastAssistant((msg) => ({ ...msg, streaming: false }));
+    } catch (err) {
+      if (err.name === "AbortError") {
+        updateLastAssistant((msg) => ({
+          ...msg,
+          content: msg.content ? `${msg.content}\n\n[Stopped]` : "[Stopped]",
+          streaming: false,
+        }));
+      } else {
+        updateLastAssistant((msg) => ({
+          ...msg,
+          content: `Failed to stream answer: ${err.message}`,
+          streaming: false,
+        }));
+      }
+    } finally {
+      if (streamAbortRef.current === controller) {
+        streamAbortRef.current = null;
+      }
+      setStreaming(false);
     }
   };
 
   const compareVideos = async () => {
+    setErrorBanner("");
+    streamAbortRef.current?.abort();
+    const controller = new AbortController();
+    streamAbortRef.current = controller;
+    setStreaming(true);
+    setMessages((prev) => [
+      ...prev,
+      { role: "User", content: "Generate a full side-by-side comparison." },
+      { role: "Assistant", content: "Analyzing both videos...", streaming: true },
+    ]);
 
     try {
-
-      const res = await axios.get(
-        `${API_URL}/compare`
-      );
-
-      setMessages(prev => [
-        ...prev,
-        {
-          role: "AI",
-          content: res.data.answer
+      const res = await axios.get(`${API_URL}/compare`, {
+        signal: controller.signal,
+        timeout: 35000,
+      });
+      setMessages((prev) => {
+        const next = [...prev];
+        next[next.length - 1] = {
+          role: "Assistant",
+          content: res.data.answer,
+          sources: res.data.sources || [],
+          streaming: false,
+        };
+        return next;
+      });
+    } catch (err) {
+      setMessages((prev) => {
+        const next = [...prev];
+        if (err.name === "CanceledError" || err.name === "AbortError") {
+          next[next.length - 1] = {
+            role: "Assistant",
+            content: "[Stopped]",
+            streaming: false,
+          };
+        } else {
+          next[next.length - 1] = {
+            role: "System",
+            content: `Comparison failed: ${err.response?.data?.detail || err.message}`,
+          };
         }
-      ]);
-
-      setSources(
-        res.data.sources || []
-      );
-
-    } catch (error) {
-
-      console.error(error);
-
-      setMessages([
-  {
-    role: "System",
-    content:
-      "Videos processed successfully."
-  }
-]);
+        return next;
+      });
+    } finally {
+      if (streamAbortRef.current === controller) {
+        streamAbortRef.current = null;
+      }
+      setStreaming(false);
     }
   };
 
+  const handleResetChat = () => {
+    stopStreaming();
+    const freshTid = newThreadId();
+    setThreadId(freshTid);
+    saveLastThreadId("");
+    setMessages([]);
+  };
+
   const viewTranscript = async (videoId) => {
+    try {
+      const res = await axios.get(`${API_URL}/transcript/${videoId}`);
+      setTranscriptModal({
+        videoId,
+        chunks: res.data.chunks || [],
+        transcript: res.data.transcript || "",
+      });
+    } catch {
+      setErrorBanner(`Transcript for Video ${videoId} is not available yet.`);
+    }
+  };
 
-  try {
+  const downloadReport = () => {
+    if (!videoAData || !videoBData) return;
+    const report = [
+      "CREATOR RAG ANALYSIS REPORT",
+      "===========================",
+      "",
+      `VIDEO A (${videoAData.platform})`,
+      `Title: ${videoAData.title}`,
+      `Creator: ${videoAData.creator} (Followers: ${videoAData.follower_count ?? "Restricted"})`,
+      `Views: ${videoAData.views ?? "Restricted"} | Likes: ${videoAData.likes ?? "Restricted"} | Comments: ${videoAData.comments ?? "Restricted"}`,
+      `Engagement Rate: ${videoAData.engagement_rate}%`,
+      `First 5s Hook: ${videoAData.hook_text}`,
+      `Hashtags: ${(videoAData.hashtags || []).join(" ")}`,
+      "",
+      `VIDEO B (${videoBData.platform})`,
+      `Title: ${videoBData.title}`,
+      `Creator: ${videoBData.creator} (Followers: ${videoBData.follower_count ?? "Restricted"})`,
+      `Views: ${videoBData.views ?? "Restricted"} | Likes: ${videoBData.likes ?? "Restricted"} | Comments: ${videoBData.comments ?? "Restricted"}`,
+      `Engagement Rate: ${videoBData.engagement_rate}%`,
+      `First 5s Hook: ${videoBData.hook_text}`,
+      `Hashtags: ${(videoBData.hashtags || []).join(" ")}`,
+    ].join("\n");
 
-    const res = await axios.get(
-      `${API_URL}/transcript/${videoId}`
-    );
+    const blob = new Blob([report], { type: "text/plain" });
+    const url = window.URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = "creator-rag-report.txt";
+    a.click();
+    window.URL.revokeObjectURL(url);
+  };
 
-    setTranscript(
-      res.data.transcript
-    );
-
-    setShowTranscript(true);
-
-  } catch (error) {
-
-    console.error(error);
-
-    alert(
-      "Transcript not available."
-    );
-  }
-};
-const viewsData = [
-  {
-    name: "Views",
-    VideoA: videoAData?.views || 0,
-    VideoB: videoBData?.views || 0
-  }
-];
-
-const likesData = [
-  {
-    name: "Likes",
-    VideoA: videoAData?.likes || 0,
-    VideoB: videoBData?.likes || 0
-  }
-];
-
-const commentsData = [
-  {
-    name: "Comments",
-    VideoA: videoAData?.comments || 0,
-    VideoB: videoBData?.comments || 0
-  }
-];
-
-const engagementData = [
-  {
-    name: "Engagement %",
-    VideoA: videoAData?.engagement_rate || 0,
-    VideoB: videoBData?.engagement_rate || 0
-  }
-];
-
-const downloadReport = () => {
-
-  const report = `
-CREATOR RAG ANALYSIS REPORT
-
-========================
-
-VIDEO A
-
-Title: ${videoAData?.title}
-Creator: ${videoAData?.creator}
-Views: ${videoAData?.views}
-Likes: ${videoAData?.likes}
-Comments: ${videoAData?.comments}
-Engagement: ${videoAData?.engagement_rate}%
-
-========================
-
-VIDEO B
-
-Title: ${videoBData?.title}
-Creator: ${videoBData?.creator}
-Views: ${videoBData?.views}
-Likes: ${videoBData?.likes}
-Comments: ${videoBData?.comments}
-Engagement: ${videoBData?.engagement_rate}%
-
-========================
-
-WINNERS
-
-Views Winner:
-${
-  videoAData?.views >
-  videoBData?.views
-    ? "Video A"
-    : "Video B"
-}
-
-Engagement Winner:
-${
-  videoAData?.engagement_rate >
-  videoBData?.engagement_rate
-    ? "Video A"
-    : "Video B"
-}
-`;
-
-  const blob = new Blob(
-    [report],
-    { type: "text/plain" }
-  );
-
-  const url =
-    window.URL.createObjectURL(blob);
-
-  const a =
-    document.createElement("a");
-
-  a.href = url;
-  a.download =
-    "creator-rag-report.txt";
-
-  a.click();
-
-  window.URL.revokeObjectURL(url);
-};
+  const videosReady = Boolean(videoAData && videoBData);
 
   return (
-
     <div className="app-container">
-
-      <h1 className="main-title">
-        🤖 Creator RAG Chatbot
-      </h1>
-
-      {/* VIDEO URLS */}
-
-      <div
-        style={{
-          display: "flex",
-          flexDirection: "column",
-          gap: "10px",
-          marginBottom: "20px"
-        }}
-      >
-
-        <input
-          className="input-box"
-          type="text"
-          placeholder="Video A URL"
-          value={videoAUrl}
-          onChange={(e) =>
-            setVideoAUrl(
-              e.target.value
-            )
-          }
-        />
-
-        <input
-          className="input-box"
-          type="text"
-          placeholder="Video B URL"
-          value={videoBUrl}
-          onChange={(e) =>
-            setVideoBUrl(
-              e.target.value
-            )
-          }
-        />
-
-        <button
-        onClick={processVideos}
-        style={{
-          padding: "12px",
-          borderRadius: "10px",
-          border: "none",
-          background: "#4f46e5",
-          color: "white",
-          fontWeight: "bold",
-          cursor: "pointer"
-        }}
-      >
-          {
-            loading
-              ? "Processing..."
-              : "Process Videos"
-          }
-        </button>
-
-      </div>
-      <h2>
-        📹 Video Analysis
-      </h2>
-      {/* VIDEO CARDS */}
-
-      <div
-        style={{
-          display: "grid",
-          gridTemplateColumns: "1fr 1fr",
-          gap: "25px",
-          marginBottom: "20px"
-        }}
-      >
-
-        {/* VIDEO A */}
-
-        <div className="glass-card video-card">
-
-          <h3>Video A</h3>
-
-          {videoAData ? (
-
-            <>
-            <img
-              src={videoAData.thumbnail}
-              alt="Video A"
-              style={{
-                width: "100%",
-                borderRadius: "12px",
-                marginBottom: "15px",
-                height: "220px",
-                objectFit: "cover"
-              }}
-            />
-            <a
-              href={videoAUrl}
-              target="_blank"
-              rel="noreferrer"
-              style={{
-                color: "#60a5fa",
-                textDecoration: "none",
-                fontWeight: "bold",
-                display: "block",
-                marginBottom: "10px"
-              }}
-            >
-              ▶ Watch on YouTube
-            </a>
-              <p>
-                Title:
-                {" "}
-                {videoAData.title}
-              </p>
-
-              <p>
-                Creator:
-                {" "}
-                {videoAData.creator}
-              </p>
-
-              <p>Views: {videoAData.views}</p>
-
-<p>Likes: {videoAData.likes}</p>
-
-<p>Comments: {videoAData.comments}</p>
-
-<p>
-  Duration: {Math.floor(videoAData.duration / 60)}m {videoAData.duration % 60}s
-</p>
-
-<p>
-  Upload Date: {
-    videoAData.upload_date
-      ? `${videoAData.upload_date.slice(6, 8)}-${videoAData.upload_date.slice(4, 6)}-${videoAData.upload_date.slice(0, 4)}`
-      : "N/A"
-  }
-</p>
-
-<p>Engagement: {videoAData.engagement_rate}%</p>
-
-<p>Chunks: {videoAData.chunks_stored}</p>
-            </>
-
-          ) : (
-
-            <p>
-              No video loaded
-            </p>
-
-          )}
-
-        </div>
-
-        {/* VIDEO B */}
-
-        <div className="glass-card video-card">
-
-  <h3>Video B</h3>
-
-  {videoBData ? (
-    <>
-      <img
-        src={videoBData.thumbnail}
-        alt="Video B"
-        style={{
-          width: "100%",
-          borderRadius: "12px",
-          marginBottom: "15px",
-          height: "220px",
-          objectFit: "cover"
-        }}
-      />
-      <a
-        href={videoBUrl}
-        target="_blank"
-        rel="noreferrer"
-        style={{
-          color: "#60a5fa",
-          textDecoration: "none",
-          fontWeight: "bold",
-          display: "block",
-          marginBottom: "10px"
-        }}
-      >
-        ▶ Watch on YouTube
-      </a>
-
-      <p>Title: {videoBData.title}</p>
-      <p>Creator: {videoBData.creator}</p>
-      <p>Views: {videoBData.views}</p>
-      <p>Likes: {videoBData.likes}</p>
-      <p>Comments: {videoBData.comments}</p>
-      <p>
-        Upload Date: {
-          videoBData.upload_date
-            ? `${videoBData.upload_date.slice(6, 8)}-${videoBData.upload_date.slice(4, 6)}-${videoBData.upload_date.slice(0, 4)}`
-            : "N/A"
-        }
-      </p>
-      <p>
-        Duration: {Math.floor(videoBData.duration / 60)}m {videoBData.duration % 60}s
-      </p>
-      <p>Engagement: {videoBData.engagement_rate}%</p>
-      <p>Chunks: {videoBData.chunks_stored}</p>
-    </>
-  ) : (
-    <p>No video loaded</p>
-  )}
-
-</div>
-
-      </div>
-
-      {/* COMPARE */}
-
-      <div
-        style={{
-          padding: "10px 15px",
-          borderRadius: "8px",
-          border: "none",
-          background: "#1e293b",
-          color: "white",
-          cursor: "pointer"
-        }}
->
-
-  <button
-    onClick={compareVideos}
-  >
-    Compare Videos
-  </button>
-
-  <button
-    onClick={() =>
-      viewTranscript("A")
-    }
-    style={{
-      padding: "10px 15px",
-      borderRadius: "8px",
-      border: "none",
-      background: "#1e293b",
-      color: "white",
-      cursor: "pointer"
-    }}
-  >
-    Transcript A
-  </button>
-
-  <button
-    onClick={() =>
-      viewTranscript("B")
-    }
-    style={{
-      padding: "10px 15px",
-      borderRadius: "8px",
-      border: "none",
-      background: "#1e293b",
-      color: "white",
-      cursor: "pointer"
-    }}
-  >
-    Transcript B
-  </button>
-
-</div>
-      <h2>
-        💬 AI Chat
-      </h2>
-      {/* CHAT */}
-
-      <div
-        style={{
-          display: "flex",
-          gap: "10px",
-          marginBottom: "20px"
-        }}
-      >
-
-        <input
-          className="input-box"
-          type="text"
-          placeholder="Ask a question..."
-          value={question}
-          onChange={(e) =>
-            setQuestion(
-              e.target.value
-            )
-          }
-          style={{
-            flex: 1
-          }}
-        />
-
-        <button
-          onClick={askQuestion}
-        >
-          Send
-        </button>
-
-      </div>
-
-      {/* CHAT HISTORY */}
-
-      <div
-        style={{
-          border:
-            "1px solid gray",
-          padding: "20px",
-          marginBottom: "20px"
-        }}
-      >
-
-        <h3>
-          Chat History
-        </h3>
-
-        <div
-          style={{
-            maxHeight: "400px",
-            overflowY: "auto"
-          }}
-        >
-
-          {messages.map(
-            (
-              msg,
-              index
-            ) => (
-
-              <div
-                key={index}
-                style={{
-                  marginBottom:
-                    "15px"
-                }}
-              >
-
-                <strong>
-                  {msg.role}
-                </strong>
-
-                <p
-                  style={{
-                    whiteSpace:
-                      "pre-wrap"
-                  }}
-                >
-                  {msg.content}
-                </p>
-
-              </div>
-
-            )
-          )}
-
-        </div>
-
-      </div>
-
-      {/* CHAT HISTORY */}
-{videoAData && videoBData && (
-  <>
-    <h2>
-      📊 Analytics Dashboard
-    </h2>
-
-    <div
-      style={{
-        border: "1px solid gray",
-        padding: "20px",
-        marginBottom: "20px"
-      }}
-    >
-  <h2>Analytics Dashboard</h2>
-
-  <div
-    style={{
-      display: "flex",
-      gap: "30px",
-      marginBottom: "20px"
-    }}
-  >
-    <h3>
-      🏆 Views Winner :
-      {
-        (videoAData?.views || 0) >
-        (videoBData?.views || 0)
-          ? " Video A"
-          : " Video B"
-      }
-    </h3>
-
-    <h3>
-      ❤️ Engagement Winner :
-      {
-        (videoAData?.engagement_rate || 0) >
-        (videoBData?.engagement_rate || 0)
-          ? " Video A"
-          : " Video B"
-      }
-    </h3>
-  </div>
-
-  {/* Views Chart */}
-
-  <h3>Views Comparison</h3>
-
-  <ResponsiveContainer
-    width="100%"
-    height={250}
-  >
-    <BarChart data={viewsData}>
-      <XAxis dataKey="name" />
-      <YAxis />
-      <Tooltip />
-      <Legend />
-
-      <Bar
-        dataKey="VideoA"
-        fill="#8884d8"
-      />
-
-      <Bar
-        dataKey="VideoB"
-        fill="#82ca9d"
-      />
-    </BarChart>
-  </ResponsiveContainer>
-
-  {/* Likes Chart */}
-
-  <h3>Likes Comparison</h3>
-
-  <ResponsiveContainer
-    width="100%"
-    height={250}
-  >
-    <BarChart data={likesData}>
-      <XAxis dataKey="name" />
-      <YAxis />
-      <Tooltip />
-      <Legend />
-
-      <Bar
-        dataKey="VideoA"
-        fill="#8884d8"
-      />
-
-      <Bar
-        dataKey="VideoB"
-        fill="#82ca9d"
-      />
-    </BarChart>
-  </ResponsiveContainer>
-
-  {/* Comments Chart */}
-
-  <h3>Comments Comparison</h3>
-
-  <ResponsiveContainer
-    width="100%"
-    height={250}
-  >
-    <BarChart data={commentsData}>
-      <XAxis dataKey="name" />
-      <YAxis />
-      <Tooltip />
-      <Legend />
-
-      <Bar
-        dataKey="VideoA"
-        fill="#8884d8"
-      />
-
-      <Bar
-        dataKey="VideoB"
-        fill="#82ca9d"
-      />
-    </BarChart>
-  </ResponsiveContainer>
-
-  {/* Engagement Chart */}
-
-  <h3>Engagement Comparison</h3>
-
-  <ResponsiveContainer
-    width="100%"
-    height={250}
-  >
-    <BarChart data={engagementData}>
-      <XAxis dataKey="name" />
-      <YAxis />
-      <Tooltip />
-      <Legend />
-
-      <Bar
-        dataKey="VideoA"
-        fill="#8884d8"
-      />
-
-      <Bar
-        dataKey="VideoB"
-        fill="#82ca9d"
-      />
-    </BarChart>
-  </ResponsiveContainer>
-
-  {/* Metrics Table */}
-
-  <h3>Metrics Table</h3>
-
-  <table
-    style={{
-      width: "100%",
-      borderCollapse: "collapse"
-    }}
-  >
-    <thead>
-      <tr>
-        <th>Metric</th>
-        <th>Video A</th>
-        <th>Video B</th>
-      </tr>
-    </thead>
-
-    <tbody>
-      <tr>
-        <td>Views</td>
-        <td>{videoAData?.views}</td>
-        <td>{videoBData?.views}</td>
-      </tr>
-
-      <tr>
-        <td>Likes</td>
-        <td>{videoAData?.likes}</td>
-        <td>{videoBData?.likes}</td>
-      </tr>
-
-      <tr>
-        <td>Comments</td>
-        <td>{videoAData?.comments}</td>
-        <td>{videoBData?.comments}</td>
-      </tr>
-
-      <tr>
-        <td>Engagement %</td>
-        <td>{videoAData?.engagement_rate}</td>
-        <td>{videoBData?.engagement_rate}</td>
-      </tr>
-    </tbody>
-  </table>
-</div>
-
-<div
-  style={{
-    textAlign: "center",
-    marginTop: "20px"
-  }}
->
-  <button
-    onClick={downloadReport}
-  >
-    Download Analysis Report
-  </button>
-</div>
-
-  </>
-)}
-
-<h2>
-  📚 Sources
-</h2>
-      {/* SOURCES */}
-
-      <div
-        style={{
-          border:
-            "1px solid gray",
-          padding: "20px"
-        }}
-      >
-
-        <h3>
-          Sources
-        </h3>
-
-        {sources.length > 0 ? (
-
-          sources.map(
-            (
-              source,
-              index
-            ) => (
-
-              <div
-                key={index}
-                style={{
-                  borderBottom:
-                    "1px solid gray",
-                  marginBottom:
-                    "10px",
-                  paddingBottom:
-                    "10px"
-                }}
-              >
-
-                <p>
-                  Video:
-                  {" "}
-                  {source.video_id}
-                </p>
-
-                <p>
-                  Creator:
-                  {" "}
-                  {source.creator}
-                </p>
-
-                <p>
-                  Engagement:
-                  {" "}
-                  {source.engagement_rate}
-                </p>
-
-              </div>
-
-            )
-          )
-
-        ) : (
-
-          <p>
-            No sources available.
+      <header className="top-header">
+        <div>
+          <h1 className="main-title">Creator Video Intelligence & RAG</h1>
+          <p className="subtitle">
+            Compare YouTube &amp; Instagram Reels transcripts, opening hooks, and engagement metrics in real time
           </p>
+        </div>
+      </header>
 
-        )}
-
-      </div>
-
-          {/* TRANSCRIPT MODAL */}
-
-      {showTranscript && (
-        <div
-          style={{
-            position: "fixed",
-            top: 0,
-            left: 0,
-            width: "100%",
-            height: "100%",
-            background: "rgba(0,0,0,0.85)",
-            zIndex: 9999
-          }}
+      <form className="glass-card url-bar" onSubmit={processVideos}>
+        <div className="url-inputs">
+          <div className="url-field">
+            <label htmlFor="video-a-url">Video A URL (YouTube or Instagram Reel)</label>
+            <input
+              id="video-a-url"
+              className="input-box"
+              type="text"
+              placeholder="https://www.youtube.com/watch?v=..."
+              value={videoAUrl}
+              onChange={(e) => setVideoAUrl(e.target.value)}
+            />
+          </div>
+          <div className="url-field">
+            <label htmlFor="video-b-url">Video B URL (Instagram Reel or YouTube)</label>
+            <input
+              id="video-b-url"
+              className="input-box"
+              type="text"
+              placeholder="https://www.instagram.com/reel/..."
+              value={videoBUrl}
+              onChange={(e) => setVideoBUrl(e.target.value)}
+            />
+          </div>
+        </div>
+        <button
+          type="submit"
+          className="primary-btn analyze-btn"
+          disabled={processing}
         >
-          <div
-            style={{
-              background: "#0f172a",
-              color: "#e2e8f0",
-              borderRadius: "15px",
-              boxShadow: "0 0 30px rgba(0,0,0,0.5)",
-              width: "80%",
-              margin: "40px auto",
-              padding: "20px",
-              maxHeight: "80vh",
-              overflowY: "auto",
-              borderRadius: "10px"
-            }}
-          >
-            <h2>Transcript</h2>
+          {processing ? "Extracting & Indexing..." : "Analyze Videos"}
+        </button>
+      </form>
 
-            <div
-              style={{
-                whiteSpace: "pre-wrap",
-                lineHeight: "1.8",
-                textAlign: "left",
-                fontSize: "16px",
-                padding: "15px",
-                maxHeight: "70vh",
-                overflowY: "auto"
-              }}
-            >
-              {transcript
-                .split(". ")
-                .map((sentence, index) => (
-                  <p
-                    key={index}
-                    style={{
-                      marginBottom: "12px"
-                    }}
-                  >
-                    {sentence}.
-                  </p>
-                ))}
-            </div>
+      {errorBanner && <div className="error-banner">{errorBanner}</div>}
 
+      {savedSession && !videoAData && !videoBData && (
+        <div className="glass-card resume-banner">
+          <div className="resume-banner-info">
+            <strong>Previous session available</strong>
+            <span>
+              {savedSession.videoA.title} vs {savedSession.videoB.title}
+            </span>
+          </div>
+          <div className="resume-banner-actions">
             <button
-              onClick={() =>
-                setShowTranscript(false)
-              }
+              type="button"
+              className="purple-outline-btn small-btn"
+              disabled={restoringSession || processing}
+              onClick={() => restoreSavedSession(true)}
             >
-              Close
+              {restoringSession ? "Restoring..." : "Resume Previous Session"}
+            </button>
+            <button
+              type="button"
+              className="ghost-btn small-btn"
+              disabled={restoringSession}
+              onClick={() => setSavedSession(null)}
+            >
+              Dismiss
             </button>
           </div>
         </div>
       )}
-    <div
-  style={{
-    textAlign: "center",
-    marginTop: "40px",
-    opacity: 0.7
-  }}
->
-  Built with React + FastAPI + ChromaDB + Gemini
-</div>
+
+      <main className="workspace-grid">
+        <section className="cards-column">
+          <div className="video-grid">
+            <VideoCard
+              label="A"
+              url={videoAUrl}
+              data={videoAData}
+              onViewTranscript={viewTranscript}
+              onSaveMetrics={handleSaveMetrics}
+            />
+            <VideoCard
+              label="B"
+              url={videoBUrl}
+              data={videoBData}
+              onViewTranscript={viewTranscript}
+              onSaveMetrics={handleSaveMetrics}
+            />
+          </div>
+        </section>
+
+        <section className="chat-column">
+          <ChatPanel
+            messages={messages}
+            streaming={streaming}
+            videosReady={videosReady}
+            onSendQuestion={sendQuestion}
+            onStopStreaming={stopStreaming}
+            onCompareVideos={compareVideos}
+            onResetChat={handleResetChat}
+          />
+        </section>
+      </main>
+
+      <StatsChart
+        videoA={videoAData}
+        videoB={videoBData}
+        onDownloadReport={downloadReport}
+      />
+
+      {transcriptModal && (
+        <div
+          className="modal-backdrop"
+          onClick={() => setTranscriptModal(null)}
+        >
+          <div
+            className="modal-card"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="modal-header">
+              <h2>Video {transcriptModal.videoId} Transcript</h2>
+              <button
+                type="button"
+                className="ghost-btn small-btn"
+                onClick={() => setTranscriptModal(null)}
+              >
+                Close
+              </button>
+            </div>
+            <div className="modal-body">
+              {transcriptModal.chunks.length > 0 ? (
+                transcriptModal.chunks.map((chunk) => {
+                  const chunkDir = detectTextDirection(
+                    chunk.text,
+                    chunk.language || transcriptModal.language
+                  );
+                  return (
+                    <div key={chunk.chunk_id} className="transcript-chunk" dir="ltr">
+                      <div className="chunk-meta" dir="ltr">
+                        <span>Chunk #{chunk.chunk_id}</span>
+                        <span>{chunk.timestamp_label}</span>
+                        {chunk.is_hook && <span className="hook-tag">Hook</span>}
+                      </div>
+                      <p className="transcript-text" dir={chunkDir}>
+                        {chunk.text}
+                      </p>
+                    </div>
+                  );
+                })
+              ) : (
+                <p
+                  className="transcript-text"
+                  dir={detectTextDirection(transcriptModal.transcript, transcriptModal.language)}
+                >
+                  {transcriptModal.transcript}
+                </p>
+              )}
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 }
