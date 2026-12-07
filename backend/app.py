@@ -71,7 +71,11 @@ def _sanitize_error_message(exc: Exception) -> str:
 def _parse_cors_origins() -> list[str]:
     raw = os.getenv(
         "CORS_ORIGINS",
-        "http://localhost:5173,http://127.0.0.1:5173,http://localhost:4173,http://127.0.0.1:4173",
+        (
+            "http://localhost:5173,http://127.0.0.1:5173,"
+            "http://localhost:4173,http://127.0.0.1:4173,"
+            "https://creator-rag-chatbot-two.vercel.app"
+        ),
     ).strip()
     if raw == "*":
         return ["*"]
@@ -90,9 +94,10 @@ app = FastAPI(title="Creator RAG Chatbot API", lifespan=lifespan)
 app.add_middleware(
     CORSMiddleware,
     allow_origins=_parse_cors_origins(),
+    allow_origin_regex=r"^https://creator-rag-chatbot.*\.vercel\.app$",
     allow_credentials=False,
     allow_methods=["GET", "POST", "PATCH", "OPTIONS"],
-    allow_headers=["Content-Type", "Authorization"],
+    allow_headers=["*"],
 )
 
 

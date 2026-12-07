@@ -8,8 +8,6 @@ import threading
 from typing import Any
 
 import httpx
-import torch
-import whisper
 import yt_dlp
 
 from metadata import get_ytdlp_cookie_opt, sanitize_ytdlp_error, validate_outbound_redirect
@@ -21,6 +19,12 @@ _WHISPER_LOCK = threading.Lock()
 
 @lru_cache(maxsize=1)
 def _get_whisper_model():
+    try:
+        import whisper
+    except ImportError as exc:
+        raise ValueError(
+            "Audio transcription requires openai-whisper, which is not installed in this environment."
+        ) from exc
     return whisper.load_model(WHISPER_MODEL_NAME)
 
 
@@ -166,6 +170,7 @@ def get_timestamped_transcript(
             downloaded_file = str(candidates[0])
 
         with _WHISPER_LOCK:
+            import torch
             model = _get_whisper_model()
             result = model.transcribe(downloaded_file, fp16=torch.cuda.is_available())
 

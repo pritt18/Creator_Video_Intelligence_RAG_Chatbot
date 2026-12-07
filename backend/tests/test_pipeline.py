@@ -374,6 +374,21 @@ class PipelineTests(unittest.TestCase):
             self.assertNotIn("secret-key-xyz", scrubbed)
             self.assertNotIn("C:\\secret\\cookies.txt", scrubbed)
 
+        # Verify deployed Vercel origin passes CORS preflight
+        preflight = self.client.options(
+            "/process-videos",
+            headers={
+                "Origin": "https://creator-rag-chatbot-two.vercel.app",
+                "Access-Control-Request-Method": "POST",
+                "Access-Control-Request-Headers": "content-type",
+            },
+        )
+        self.assertEqual(preflight.status_code, 200)
+        self.assertEqual(
+            preflight.headers.get("access-control-allow-origin"),
+            "https://creator-rag-chatbot-two.vercel.app",
+        )
+
     def test_09_metrics_update_and_compare_order(self):
         self._seed_sample_videos()
         upd = self.client.patch(
