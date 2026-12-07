@@ -1,380 +1,180 @@
-# 🚀 AI-Powered Creator Analytics & RAG Chatbot
+# Creator Video Intelligence & RAG Chatbot
 
-An intelligent YouTube video analysis platform that combines **Generative AI**, **Retrieval-Augmented Generation (RAG)**, **Whisper AI**, and **YouTube Analytics** to compare creators, analyze engagement metrics, extract transcripts, and answer questions using contextual video content.
-
----
-
-## 📌 Overview
-
-The AI-Powered Creator Analytics & RAG Chatbot helps users analyze and compare YouTube videos by:
-
-* Extracting video metadata
-* Generating transcripts using Whisper AI
-* Storing transcript chunks in ChromaDB
-* Answering contextual questions using Gemini AI
-* Comparing creator performance through interactive analytics dashboards
-* Exporting comparison reports
-
-This project demonstrates modern AI application development by integrating Large Language Models (LLMs), vector databases, speech-to-text processing, and full-stack web development.
+A full-stack RAG analytics platform for comparing **YouTube** videos and **Instagram Reels** side by side. It extracts video metadata, computes engagement rates, pulls or transcribes timestamped speech, indexes chunks in **ChromaDB** using local **E5** embeddings, and powers a **streaming LangGraph RAG** assistant with inline chunk citations and multi-turn conversation memory.
 
 ---
 
-## ✨ Features
+## Key Capabilities
 
-### 🎥 YouTube Video Processing
-
-* Accepts YouTube video URLs
-* Extracts metadata automatically
-* Supports comparison of two videos
-
-### 📝 Transcript Extraction
-
-* Downloads video audio using yt-dlp
-* Generates transcripts using OpenAI Whisper
-* Stores transcript chunks for semantic search
-
-### 🧠 RAG-Based Question Answering
-
-* Context-aware chatbot
-* Uses transcript chunks as knowledge base
-* Provides grounded responses based on video content
-
-### 📊 Analytics Dashboard
-
-* Views comparison
-* Likes comparison
-* Comments comparison
-* Engagement rate comparison
-* Winner identification
-
-### 📄 Report Generation
-
-* Download detailed comparison reports
-* Includes creator insights and performance metrics
-
-### 🔍 Transcript Viewer
-
-* View full video transcripts
-* Easy content exploration
+- **Cross-Platform Video Ingestion (YouTube & Instagram Reels)**
+  - Extracts `title`, `creator`, `follower_count`, `views`, `likes`, `comments`, `hashtags`, `upload_date`, `duration`, and `thumbnail`.
+  - Computes **Engagement Rate** dynamically: `((likes + comments) / views) * 100`.
+  - Includes a public HTML meta-tag fallback for Instagram Reels when `yt-dlp` omits counts, plus an inline metrics editor (`PATCH /videos/metrics`) when a platform restricts unauthenticated metrics.
+- **Fast Timestamped Transcription**
+  - **Fast path:** Uses existing English captions (`json3` / `vtt`) directly when available (zero audio download or GPU compute).
+  - **Fallback path:** Downloads audio into an auto-cleaned temporary directory via `yt-dlp` and transcribes with **OpenAI Whisper** (`base`) with segment timestamps.
+- **Hook-Aware Chunking & Local E5 Embeddings**
+  - Uses `LangChain` `RecursiveCharacterTextSplitter` (`chunk_size=500`, `chunk_overlap=100`) mapped back to `[MM:SS - MM:SS]` timestamps.
+  - Isolates the **first 5 seconds** opening hook (`hook_text` + `is_hook=True` on Chunk 0) so hook comparisons are grounded in exact opening lines.
+  - Embeds chunks locally with `intfloat/e5-small-v2` (`passage:` / `query:` prefixes, 384 dimensions) via a custom LangChain `Embeddings` adapter.
+- **Streaming LangGraph RAG with Citations & Memory**
+  - Balanced per-video retrieval (`video_id="A"` and `video_id="B"`) so comparative queries always inspect evidence from both videos.
+  - Streams tokens over Server-Sent Events (`POST /chat/stream`) with `[Video X, Chunk #]` citations and timestamps.
+  - Maintains persistent multi-turn conversation history per `thread_id` across server restarts using a custom stdlib `SQLiteCheckpointSaver` (`checkpoints.sqlite3`) with LangGraph `add_messages`.
+- **Side-by-Side Workspace UI**
+  - React + Vite dashboard with side-by-side video cards, quick-prompt chips, streaming chat with expandable citation previews, timestamped transcript modal, Recharts analytics, and report export.
 
 ---
 
-## 🏗️ System Architecture
+## System Architecture
 
 ```text
-YouTube URL
-      │
-      ▼
-    yt-dlp
-      │
-      ▼
- Audio Extraction
-      │
-      ▼
-  Whisper AI
-      │
-      ▼
- Transcript
-      │
-      ▼
- Text Chunking
-      │
-      ▼
- Embeddings
-      │
-      ▼
-   ChromaDB
-      │
-      ▼
- Gemini AI
-      │
-      ▼
- Contextual Answers
+YouTube / Instagram Reel URLs (Video A & Video B)
+        │
+        ▼
+  yt-dlp (+ IG public meta fallback)
+        ├──► Metadata + Hashtags + Engagement Rate
+        └──► Captions (json3/vtt) OR Temp Audio ──► Whisper (timestamped segments)
+                                                            │
+                                                            ▼
+                                           Hook-Aware Chunking (500 chars / 100 overlap)
+                                                            │
+                                                            ▼
+                                           Local E5 Embeddings (intfloat/e5-small-v2)
+                                                            │
+                                                            ▼
+                                           ChromaDB (tagged with video_id, chunk_id, timestamps)
+                                                            │
+        ┌───────────────────────────────────────────────────┘
+        ▼
+  LangGraph MemorySaver + Balanced A/B Retriever
+        │
+        ▼
+  Gemini 2.5 Flash (SSE Token Streaming + Inline Citations)
+        │
+        ▼
+  React Side-by-Side Cards + Streaming Chat + Recharts Dashboard
 ```
 
 ---
 
-## 🛠️ Tech Stack
+## Engineering Trade-offs & Cost/Scale Design
 
-### Frontend
-
-* React.js
-* Axios
-* Recharts
-* HTML5
-* CSS3
-
-### Backend
-
-* FastAPI
-* Python
-
-### AI & Machine Learning
-
-* Google Gemini AI
-* OpenAI Whisper
-* Retrieval-Augmented Generation (RAG)
-
-### Database
-
-* ChromaDB (Vector Database)
-
-### Data Processing
-
-* yt-dlp
-* FFmpeg
+1. **Captions-First + Whisper Fallback**
+   - Running Whisper on every video at 1,000+ videos/day is CPU/GPU-heavy and adds 15–45s latency per video. Fetching existing `json3`/`vtt` captions first drops latency to ~1s and zero compute for most YouTube videos, reserving Whisper for Reels and uncaptioned videos.
+2. **Local `intfloat/e5-small-v2` Embeddings vs. Paid Embedding APIs**
+   - A 384-dim E5 model runs locally in milliseconds per video with zero per-token API cost, while keeping semantic retrieval quality high when paired with `passage:`/`query:` prefixes.
+3. **Chunk Size (`500` chars / `100` overlap) & Balanced A/B Retrieval**
+   - Short-form videos (Reels/Shorts) typically have 300–1,500 characters of speech. `500/100` splits longer videos cleanly without fragmenting sentences in 30-second Reels, while querying top-k **per `video_id`** prevents one longer video from crowding out the other in top-k vector results.
+4. **Scaling Beyond Single-Node Local Storage (10,000+ Users)**
+   - **Vector DB:** Swap local `PersistentClient` ChromaDB for Qdrant or pgvector (`HNSW` index + `tenant_id`/`session_id` metadata filters).
+   - **Checkpointer:** The single-node app uses `SQLiteCheckpointSaver` (`sqlite3`) so threads persist across restarts with zero external services; for multi-worker horizontal scaling, swap to `PostgresSaver` / Redis.
+   - **Ingestion Queue:** Move `yt-dlp` + Whisper extraction into async background workers (Celery / BullMQ) with URL-hash caching in Redis/Postgres so duplicate popular URLs are never re-transcribed.
+   - **Instagram Rate Limits:** Production workloads should use authenticated session cookies (`COOKIES_FILE`) or official Meta/Graph APIs where authorized, since unauthenticated scraping can be rate-limited or hide view/follower counts.
 
 ---
 
-## 📂 Project Structure
+## Project Structure
 
 ```text
 creator-rag-chatbot/
-│
 ├── backend/
-│   ├── app.py
-│   ├── ingest.py
-│   ├── rag.py
-│   ├── compare.py
-│   ├── metadata.py
-│   ├── whisper_transcript.py
-│   ├── embedder.py
-│   ├── chroma_db.py
-│   └── requirements.txt
-│
+│   ├── app.py                 # FastAPI routes + SSE streaming endpoint
+│   ├── ingest.py              # Single-pass ingestion, batch embedding, metric updates
+│   ├── metadata.py            # YouTube & Instagram metadata + hashtag + engagement extraction
+│   ├── whisper_transcript.py  # Caption-first + temp-dir Whisper timestamped transcription
+│   ├── embedder.py            # LangChain E5Embeddings + timestamp-aware chunking
+│   ├── chroma_db.py           # ChromaDB client + local video metadata store
+│   ├── rag.py                 # Balanced A/B retrieval, prompt builder, SSE stream generator
+│   ├── memory_graph.py        # LangGraph StateGraph + SQLiteCheckpointSaver checkpointer
+│   ├── compare.py             # Full A/B comparison summary endpoint logic
+│   ├── gemini_client.py       # Gemini API wrapper (sync + streaming)
+│   ├── models.py              # Pydantic request schemas
+│   ├── tests/
+│   │   └── test_pipeline.py   # Automated backend unit & integration tests
+│   ├── requirements.txt
+│   └── .env.example
 ├── frontend/
 │   ├── src/
-│   │   ├── App.jsx
-│   │   ├── main.jsx
+│   │   ├── App.jsx            # Main workbench & SSE client
+│   │   ├── App.css
 │   │   └── components/
-│   └── package.json
-│
-└── README.md
+│   │       ├── VideoCard.jsx  # Side-by-side video metadata, hook & metrics editor
+│   │       ├── ChatPanel.jsx  # Streaming chat UI, quick prompts & citation previews
+│   │       └── StatsChart.jsx # Recharts dashboard & comparison table
+│   ├── package.json
+│   └── .env.example
+└── readme.md
 ```
 
 ---
 
-## ⚙️ Installation Guide
+## Local Setup
 
-### 1️⃣ Clone Repository
+### 1. Prerequisites
+- Python 3.11+
+- Node.js 18+
+- `ffmpeg` installed and available on `PATH` (required by Whisper for audio decoding)
 
-```bash
-git clone https://github.com/pritt18/creator-rag-chatbot.git
-cd creator-rag-chatbot
-```
-
----
-
-### 2️⃣ Backend Setup
+### 2. Backend
 
 ```bash
 cd backend
+python -m venv venv
+# Windows:
+venv\Scripts\activate
+# macOS/Linux:
+# source venv/bin/activate
 
 pip install -r requirements.txt
+cp .env.example .env
+# Add your GEMINI_API_KEY in backend/.env
+
+uvicorn app:app --reload --port 8000
 ```
 
-Create a `.env` file:
-
-```env
-GEMINI_API_KEY=YOUR_API_KEY
-```
-
-Run Backend:
-
-```bash
-uvicorn app:app --reload
-```
-
-Backend URL:
-
-```text
-https://creator-rag-chatbot.onrender.com
-```
-
----
-
-### 3️⃣ Frontend Setup
+### 3. Frontend
 
 ```bash
 cd frontend
-
 npm install
+cp .env.example .env
 npm run dev
 ```
 
-Frontend URL:
+Open `http://localhost:5173`.
 
-```text
-http://localhost:5173
+### 4. Running Tests
+
+```bash
+# Backend unit & integration tests
+backend\venv\Scripts\python.exe -m unittest discover -s backend/tests -v
+
+# Frontend production build & lint
+cd frontend && npm run build && npm run lint
 ```
 
 ---
 
-## 📡 API Endpoints
+## API Endpoints
 
-### Home
-
-```http
-GET /
-```
-
-Returns API status.
-
----
-
-### Process Videos
-
-```http
-POST /process-videos
-```
-
-Request:
-
-```json
-{
-  "video_a_url": "youtube_url",
-  "video_b_url": "youtube_url"
-}
-```
+| Method | Endpoint | Description |
+| :--- | :--- | :--- |
+| `GET` | `/` | API health check |
+| `GET` | `/videos` | Fetch currently indexed Video A and Video B metadata |
+| `POST` | `/process-videos` | Ingest `{ "video_a_url": "...", "video_b_url": "..." }` |
+| `PATCH` | `/videos/metrics` | Update manual metric overrides and recalculate engagement rate |
+| `POST` | `/chat/stream` | Stream RAG answer via SSE (`sources`, `token`, `done`) |
+| `POST` | `/chat` | Non-streaming RAG endpoint (`question`, `thread_id`) |
+| `GET` | `/compare` | Full side-by-side comparison report |
+| `GET` | `/transcript/{video_id}` | Timestamped transcript chunks for `A` or `B` |
 
 ---
 
-### Chat
-
-```http
-POST /chat
-```
-
-Request:
-
-```json
-{
-  "question": "Who created Video A?"
-}
-```
-
----
-
-### Compare Videos
-
-```http
-GET /compare
-```
-
-Returns analytics comparison.
-
----
-
-### Transcript
-
-```http
-GET /transcript/{video_id}
-```
-
-Returns stored transcript.
-
----
-
-## 📊 Metrics Calculated
-
-### Engagement Rate
-
-```text
-Engagement Rate =
-((Likes + Comments) / Views) × 100
-```
-
-Used to determine audience interaction effectiveness.
-
----
-
-## 🚀 Future Enhancements
-
-* Multi-video comparison
-* Sentiment analysis
-* Creator recommendation engine
-* Trend prediction
-* PDF report export
-* Dashboard authentication
-* Cloud deployment
-* Video thumbnail insights
-* Voice-based querying
-
----
-
-## 💡 Key Learnings
-
-* Retrieval-Augmented Generation (RAG)
-* Vector Databases
-* LLM Integration
-* FastAPI Backend Development
-* React Dashboard Development
-* Whisper Speech Recognition
-* YouTube Data Processing
-* AI Application Architecture
-
----
-
-## 📸 Screenshots
-
-### Home Dashboard
-
-![alt text](image.png)
-
-![alt text](image-1.png)
-### Video Comparison Dashboard
-
-![alt text](image-2.png)
-
-### Transcript Viewer
-
-![alt text](image-3.png)
-
-![alt text](image-4.png)
-
-### AI Chat Interface
-
-![alt text](image-5.png)
-
-![alt text](image-6.png)
-
-### Analytics Dashboard
-
-![alt text](image-7.png)
-
-![alt text](image-8.png)
----
-
-## Live Demo
-
-Frontend: https://creator-rag-chatbot-two.vercel.app
-
-Backend: https://creator-rag-chatbot.onrender.com
-
-## Known Limitations
-
-The deployed cloud version may not fetch transcripts or metadata for some
-YouTube videos because YouTube may block automated requests from cloud
-servers using anti-bot protection (HTTP 429 / Sign in to confirm you're not a bot).
-
-The complete implementation is included in the repository and works in
-local development environments where YouTube access is available.
-
-Possible production solutions:
-- YouTube Data API
-- Authenticated yt-dlp cookies
-- Background processing workers
-
-## 👨‍💻 Author
+## Author
 
 **Pritam Gangurde**
 
-📧 pritamgangurde18@gmail.com
-
-🔗 LinkedIn:
-https://www.linkedin.com/in/pritam-gangurde-b51528249
-
-💻 GitHub:
-https://github.com/pritt18
-
----
+- Email: pritamgangurde18@gmail.com
+- LinkedIn: https://www.linkedin.com/in/pritam-gangurde-b51528249
+- GitHub: https://github.com/pritt18
